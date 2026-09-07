@@ -1,0 +1,541 @@
+<!-- CSCE 31903 Programming Paradigms 		  -->
+<!-- Fall 2025 								              -->
+<!-- Assignment 6 JavaScript Starter Code 	-->
+<!-- Name: Ibrahim Khan                     -->
+<!-- UA ID: 100457042 								      -->
+<!-- Date: 11/23/2025                       -->
+
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Link's Paradigm - Assignment 6</title>
+  <style>
+    /* Simple page styling and the drop zone */
+    body { font-family: sans-serif; text-align: center; padding: 20px; }
+    #dropZone {
+      width: 600px; height: 150px; border: 2px dashed #888;
+      margin: 20px auto; line-height: 150px; color: #888; font-size: 20px;
+      border-radius: 10px; user-select: none;
+    }
+    #dropZone.hover { border-color: #333; color: #333; }
+    canvas { display: block; margin: 20px auto; border: 1px solid #cccccc; }
+  </style>
+</head>
+<body>
+
+  <h2>Drag your map JSON file here</h2>
+  <div id="dropZone">Drop map file here</div>
+  <!-- The canvas the game draws on -->
+  <canvas id="myCanvas" width="1000" height="500"></canvas>
+
+  <script type="text/javascript">
+
+  // CONSTANTS
+  const VIEW_W = 1000;
+  const VIEW_H = 500;
+  const WORLD_W = 2000; // 2x2 rooms
+  const WORLD_H = 1000;
+
+  // IMAGE LOADER
+  function loadImage(path) {
+      var img = new Image();
+      img.src = path; // assumes images live next to game.html
+      return img;
+  }
+
+  // SPRITES
+  class Sprite {
+      constructor(x, y, w, h, img) {
+          this.x = x; this.y = y; this.w = w; this.h = h;
+          this.img = img; // Image object or null
+      }
+      update() { return true; } // default: stay alive
+      draw(g, sx, sy) {
+        // draw with camera offset (sx, sy)
+          if (this.img) g.drawImage(this.img, this.x - sx, this.y - sy, this.w, this.h);
+          else {
+              g.strokeStyle = "black";
+              g.strokeRect(this.x - sx, this.y - sy, this.w, this.h);
+          }
+      }
+      // AABB helpers
+      left()   { return this.x; }
+      right()  { return this.x + this.w; }
+      top()    { return this.y; }
+      bottom() { return this.y + this.h; }
+      containsPoint(px, py) {
+          return px >= this.x && px < this.x + this.w && py >= this.y && py < this.y + this.h;
+      }
+      static intersects(a, b) {
+        // basic AABB overlap check
+          if (a.right()  <= b.left())   return false;
+          if (a.left()   >= b.right())  return false;
+          if (a.bottom() <= b.top())    return false;
+          if (a.top()    >= b.bottom()) return false;
+          return true;
+      }
+  }
+  // TREE (solid wall tile)
+  class Tree extends Sprite {
+    constructor(x, y) {
+      super(x, y, 75, 75, Tree.image);
+      this.type = "tree";
+    }
+    static image = loadImage("tree.png");
+  }
+  // TREASURE CHEST (closed -> rupee phase -> removed)
+  class TreasureChest extends Sprite {
+    constructor(x, y) {
+      super(x, y, 60, 60, TreasureChest.closedImg);
+      this.type = "chest";
+      this.state = 0;        // 0 = closed, 1 = rupee showing
+      this.rupeeFrames = 0;  // counts frames while rupee is visible
+      this.collected = false;
+    }
+
+    static closedImg = loadImage("treasurechest.png");
+    static rupeeImg  = loadImage("rupee.png");
+
+    // Open chest: start rupee phase
+    open() {
+      if (this.state === 0) {
+        this.state = 1;
+        this.rupeeFrames = 0;
+        this.collected = false;
+      }
+    }
+
+    // delay before pickup is allowed 
+    canCollect() { return (this.state === 1) && (this.rupeeFrames >= 25); }
+
+    // while not yet collectable, the rupee acts like a solid wall
+    blocksPlayer() { return (this.state === 1) && !this.canCollect(); }
+
+    collect() { if (this.state === 1) this.collected = true; }
+    isClosed() { return this.state === 0; }
+
+    update() {
+      if (this.state === 0) return true;          // closed chest persists
+      if (this.collected)   return false;         // remove after collection
+      this.rupeeFrames++;                         // rupee phase timer
+      if (this.rupeeFrames >= 120) return false;  // lifetime 
+      return true;
+    }
+
+    draw(g, sx, sy) { // draw closed chest or rupee depnding on state
+      if (this.state === 0) {
+        g.drawImage(TreasureChest.closedImg, this.x - sx, this.y - sy, this.w, this.h);
+      } else {
+        g.drawImage(TreasureChest.rupeeImg,  this.x - sx, this.y - sy, this.w, this.h);
+      }
+    }
+  }
+  // LINK (player) with simple step animation
+  class Link extends Sprite {
+    constructor(x, y) {
+      super(x, y, 50, 50, null);
+      this.type = "link";
+      this.fx = x; this.fy = y;
+      this.px = x; this.py = y;
+      this.speed = 6;
+      this.facing = "down";
+
+      // base directional frames
+      this.imgDown  = loadImage("link1.png");
+      this.imgLeft  = loadImage("link12.png");
+      this.imgRight = loadImage("link23.png");
+      this.imgUp    = loadImage("link34.png");
+
+      // frames for a tiny step animation
+      this.imgDown2  = loadImage("link2.png");
+      this.imgLeft2  = loadImage("link13.png");
+      this.imgRight2 = loadImage("link24.png");
+      this.imgUp2    = loadImage("link35.png");
+
+      // walk animation state
+      this.walkTick = 0;
+      this.walkIndex = 0; // 0 or 1
+      this.moving = false;
+    }
+    // Pass input state from Controller each frame
+    setMove(left, right, up, down) {
+      this.mvL = left; this.mvR = right; this.mvU = up; this.mvD = down;
+    }
+
+    // Push Link out of a solid rectangle based on where he came from
+    resolveAgainstBox(L, T, R, B) {
+      if (this.px + this.w <= L) { this.x = L - this.w; this.fx = this.x; return; }
+      if (this.px >= R)          { this.x = R;         this.fx = this.x; return; }
+      if (this.py + this.h <= T) { this.y = T - this.h; this.fy = this.y; return; }
+      if (this.py >= B)          { this.y = B;          this.fy = this.y; return; }
+    }
+
+    update() { // remember last integer position for collision resolve
+      this.px = this.x;
+      this.py = this.y;
+
+      // build movement from key state
+      var dx = 0, dy = 0;
+      if (this.mvL) { dx -= this.speed; this.facing = "left"; }
+      if (this.mvR) { dx += this.speed; this.facing = "right"; }
+      if (this.mvU) { dy -= this.speed; this.facing = "up"; }
+      if (this.mvD) { dy += this.speed; this.facing = "down"; }
+
+      this.moving = (dx !== 0 || dy !== 0);
+
+      // apply movement to float position
+      this.fx += dx; this.fy += dy;
+
+      // clamp to world bounds
+      if (this.fx < 0) this.fx = 0;
+      if (this.fy < 0) this.fy = 0;
+      if (this.fx > WORLD_W - this.w) this.fx = WORLD_W - this.w;
+      if (this.fy > WORLD_H - this.h) this.fy = WORLD_H - this.h;
+
+      // snap to integers for drawing and AABB math
+      this.x = (this.fx | 0);
+      this.y = (this.fy | 0);
+
+      // step animation while moving
+      if (this.moving) {
+        this.walkTick++;
+        if (this.walkTick >= 6) { // flip cadence
+          this.walkTick = 0;
+          this.walkIndex = 1 - this.walkIndex; // toggle
+        }
+      } else {
+        this.walkTick = 0;
+        this.walkIndex = 0;
+      }
+
+      return true;
+    }
+
+    draw(g, sx, sy) {
+      // choose frames for direction
+      var base = this.imgDown, step = this.imgDown2;
+      if (this.facing === "left")  { base = this.imgLeft;  step = this.imgLeft2; }
+      else if (this.facing === "right"){ base = this.imgRight; step = this.imgRight2; }
+      else if (this.facing === "up")   { base = this.imgUp;    step = this.imgUp2; }
+
+      // use step only if moving AND it actually loaded
+      var useStep = this.moving && this.walkIndex === 1 && step && step.naturalWidth > 0;
+      var img = useStep ? step : base;
+
+      g.drawImage(img, this.x - sx, this.y - sy, this.w, this.h);
+    }
+  }
+
+  // BOOMERANG (moves straight and animates)
+  class Boomerang extends Sprite {
+    constructor(x, y, dir) {
+      super(x, y, 32, 32, null);
+      this.fx = x; this.fy = y;
+      this.dir = dir;
+      this.vx = 0; this.vy = 0;
+      this.alive = true;
+      this.type = "boomerang";
+      this.speed = 16;
+
+      // set velocity by direction (0=L, 1=U, 2=R, 3=D)
+      if (dir === 0) { this.vx = -this.speed; this.vy = 0; }      // left
+      else if (dir === 1) { this.vx = 0; this.vy = -this.speed; } // up
+      else if (dir === 2) { this.vx =  this.speed; this.vy = 0; } // right
+      else { this.vx = 0; this.vy =  this.speed; }                // down
+
+      // simple 4-frame spin animation
+      this.frames = [
+        loadImage("boomerang1.png"),
+        loadImage("boomerang2.png"),
+        loadImage("boomerang3.png"),
+        loadImage("boomerang4.png")
+      ];
+      this.animTick = 0;
+      this.animIndex = 0;
+    }
+
+    kill() { this.alive = false; }
+
+    update() {
+      if (!this.alive) return false;
+      this.fx += this.vx; this.fy += this.vy;
+      this.x = (this.fx|0); this.y = (this.fy|0);
+
+      // animate
+      this.animTick++;
+      if (this.animTick >= 3) {
+        this.animTick = 0;
+        this.animIndex = (this.animIndex + 1) % this.frames.length;
+      }
+
+      // kill if off world
+      if (this.x < -64 || this.y < -64 || this.x > WORLD_W+64 || this.y > WORLD_H+64) return false;
+      return true;
+    }
+
+    draw(g, sx, sy) {
+      var img = this.frames[this.animIndex];
+      if (img && img.naturalWidth > 0) {
+        g.drawImage(img, this.x - sx, this.y - sy, this.w, this.h);
+      } else {
+        // visible fallback if images aren’t found yet
+        g.strokeStyle = "black";
+        g.strokeRect(this.x - sx, this.y - sy, this.w, this.h);
+      }
+    }
+  }
+
+  // MODEL (game state/rules) 
+  class Model {
+    constructor() {
+      this.sprites = [];
+      this.link = new Link(350, 250);
+      this.sprites.push(this.link);
+
+      // world walls
+      this.addRoomBorders();
+
+      // one chest in each room (2x2 rooms)
+      this.sprites.push(new TreasureChest(200, 200));                   // (0,0)
+      this.sprites.push(new TreasureChest(200 + VIEW_W, 220));          // (1,0)
+      this.sprites.push(new TreasureChest(220, 200 + VIEW_H));          // (0,1)
+      this.sprites.push(new TreasureChest(220 + VIEW_W, 220 + VIEW_H)); // (1,1)
+
+      this.rupees = 0;
+    }
+
+    addRoomBorders() {
+    // Top & bottom rows (exactly on the edges)
+    for (var x = 0; x <= WORLD_W - 75; x += 75) {
+      this.sprites.push(new Tree(x, 0));
+      this.sprites.push(new Tree(x, WORLD_H - 75));
+    }
+    // Left & right columns (stop one tile before the corners so no overlap)
+    for (var y = 75; y <= WORLD_H - 150; y += 75) {
+      this.sprites.push(new Tree(0, y));
+      this.sprites.push(new Tree(WORLD_W - 75, y));
+    }
+    }
+
+
+    update() {
+      // update & prune dead sprites
+      for (var i = 0; i < this.sprites.length; i++) {
+        if (!this.sprites[i].update()) { this.sprites.splice(i, 1); i--; }
+      }
+
+      // Link collisions (trees, chests/rupees)
+      var L = this.link;
+      for (var j = 0; j < this.sprites.length; j++) {
+        var s = this.sprites[j];
+        if (s === L) continue;
+        if (!Sprite.intersects(L, s)) continue;
+
+        if (s.type === "tree") { // push link out so trees feel solid
+          L.resolveAgainstBox(s.left(), s.top(), s.right(), s.bottom());
+        }
+        else if (s.type === "chest") {
+          if (s.isClosed()) {
+            // touching a closed chest opens it but still blocks this frame
+            s.open();
+            L.resolveAgainstBox(s.left(), s.top(), s.right(), s.bottom());
+          } else {
+            // rupee phase: block until collectable; then collect on contact
+            if (s.blocksPlayer()) {
+              L.resolveAgainstBox(s.left(), s.top(), s.right(), s.bottom());
+            } else if (s.canCollect()) {
+              s.collect();
+              this.rupees++;
+            }
+          }
+        }
+      }
+
+      // Boomerang collisions (boomerang vs trees/chests)
+      for (var a = 0; a < this.sprites.length; a++) {
+        var b = this.sprites[a];
+        if (b.type !== "boomerang") continue;
+
+        for (var k = 0; k < this.sprites.length; k++) {
+          var t = this.sprites[k];
+          if (t === b) continue;
+          if (!Sprite.intersects(b, t)) continue;
+
+          if (t.type === "tree") { // boomerang dies on tree
+            b.kill();
+            break;
+          }
+          else if (t.type === "chest") {
+            if (t.isClosed()) { // open chest on hit
+              t.open();
+              b.kill();
+              break;
+            } else {
+              if (t.canCollect()) {
+                t.collect(); // collect rupee on hit (after delay)
+                this.rupees++;
+                b.kill();
+                break;
+              } else if (t.blocksPlayer()) {
+                // rupee not yet collectable, boomerang still dies on it
+                b.kill();
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // spawn a boomerang from Link’s center in the facing direction
+    throwBoomerang() {
+      var L = this.link;
+
+      // map facing -> dir (0=L,1=U,2=R,3=D)
+      var dir = 3;
+      if (L.facing === "left")  dir = 0;
+      else if (L.facing === "up")   dir = 1;
+      else if (L.facing === "right")dir = 2;
+
+      var bx = L.x + (L.w >> 1) - 16;
+      var by = L.y + (L.h >> 1) - 16;
+      this.sprites.push(new Boomerang(bx, by, dir));
+    }
+  }
+
+  // VIEW 
+  class View {
+      constructor(model) {
+          this.model = model;
+          this.canvas = document.getElementById("myCanvas");
+          this.ctx = this.canvas.getContext("2d");
+          this.scrollX = 0; this.scrollY = 0; // top-left corner of the room
+      }
+      update() {
+          var g = this.ctx;
+          var L = this.model.link;
+
+          // Room-based camera: snap to room Link is in (not centered on Link)
+          var desiredX = Math.floor(L.x / VIEW_W) * VIEW_W;
+          var desiredY = Math.floor(L.y / VIEW_H) * VIEW_H;
+          this.scrollX = desiredX;
+          this.scrollY = desiredY;
+
+          // Clamp camera to world bounds
+          if (this.scrollX < 0) this.scrollX = 0;
+          if (this.scrollY < 0) this.scrollY = 0;
+          if (this.scrollX > WORLD_W - VIEW_W) this.scrollX = WORLD_W - VIEW_W;
+          if (this.scrollY > WORLD_H - VIEW_H) this.scrollY = WORLD_H - VIEW_H;
+
+          // Clear background and paint grass
+          g.clearRect(0, 0, VIEW_W, VIEW_H);
+          g.fillStyle = "rgb(72,152,72)";
+          g.fillRect(0, 0, VIEW_W, VIEW_H);
+
+          for (var i = 0; i < this.model.sprites.length; i++) {
+              this.model.sprites[i].draw(g, this.scrollX, this.scrollY);
+          }
+
+          // HUD: rupee counter
+          g.fillStyle = "white";
+          g.font = "20px sans-serif";
+          g.textAlign = "right";
+          g.fillText("Rupees: " + this.model.rupees, VIEW_W - 15, 25);
+          g.textAlign = "left";
+      }
+  }
+
+  // CONTROLLER
+  class Controller {
+    constructor(model, view) {
+      this.model = model;
+      this.view = view;
+      // input state
+      this.keyLeft = false; this.keyRight = false; this.keyUp = false; this.keyDown = false;
+      this.spaceDown = false;
+      // throw cooldown: so you can't spam too fast
+      this.cooldown = 0;
+
+      var self = this;
+      document.addEventListener('keydown', function(e){ self.onKeyDown(e); }, false);
+      document.addEventListener('keyup',   function(e){ self.onKeyUp(e); },   false);
+    }
+    onKeyDown(e) {
+      // arrow keys
+      if (e.keyCode === 37) this.keyLeft = true;
+      else if (e.keyCode === 39) this.keyRight = true;
+      else if (e.keyCode === 38) this.keyUp = true;
+      else if (e.keyCode === 40) this.keyDown = true;
+
+      // space to throw; prevent browser scroll
+      else if (e.keyCode === 32) {
+        e.preventDefault();
+        this.spaceDown = true;
+      }
+    }
+    onKeyUp(e) {
+      if (e.keyCode === 37) this.keyLeft = false;
+      else if (e.keyCode === 39) this.keyRight = false;
+      else if (e.keyCode === 38) this.keyUp = false;
+      else if (e.keyCode === 40) this.keyDown = false;
+      else if (e.keyCode === 32) this.spaceDown = false;
+    }
+    update() {
+      // pass current key states to Link
+      this.model.link.setMove(this.keyLeft, this.keyRight, this.keyUp, this.keyDown);
+
+      if (this.cooldown > 0) this.cooldown--;
+      if (this.spaceDown && this.cooldown === 0) {
+        this.cooldown = 10; 
+        this.model.throwBoomerang();
+      }
+    }
+  }
+
+  // GAME LOOP
+  class Game {
+      constructor() {
+          this.model = new Model();
+          this.view = new View(this.model);
+          this.controller = new Controller(this.model, this.view);
+
+          // Keep the starter drag-and-drop zone
+          var dropZone = document.getElementById("dropZone");
+          var self = this;
+          ["dragenter","dragover","dragleave","drop"].forEach(function(eventName){
+              dropZone.addEventListener(eventName, function(e){ e.preventDefault(); e.stopPropagation(); });
+          });
+          ["dragenter","dragover"].forEach(function(eventName){
+              dropZone.addEventListener(eventName, function(){ dropZone.classList.add("hover"); });
+          });
+          ["dragleave","drop"].forEach(function(eventName){
+              dropZone.addEventListener(eventName, function(){ dropZone.classList.remove("hover"); });
+          });
+          dropZone.addEventListener("drop", function(e){
+              var file = e.dataTransfer.files[0];
+              if (!file) return;
+              if (!file.name.endsWith(".json")) { alert("Please drop your map JSON file here."); return; }
+              var reader = new FileReader();
+              reader.onload = function(ev){
+                  try { var data = JSON.parse(ev.target.result); /* hook up if needed */ }
+                  catch(err){ alert("Error parsing JSON: " + err.message); }
+              };
+              reader.readAsText(file);
+          });
+      }
+      onTimer() {
+        // fixed update order: input -> logic -> draw
+          this.controller.update();
+          this.model.update();
+          this.view.update();
+      }
+  }
+
+  // Create the game
+  var game = new Game();
+  var timer = setInterval(function(){ game.onTimer(); }, 40);
+  </script>
+
+</body>
+</html>
